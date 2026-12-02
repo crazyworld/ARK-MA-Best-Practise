@@ -233,7 +233,10 @@ def test_reject_reason_resumes_session_for_agent_rollback(tmp_path):
             self.resumed.append((current_job, message))
 
     runner = _Runner()
-    hitl = hitl_mod.Topic6Hitl(hitl_mod.Topic6HitlDeps(store=store, runner=runner))
+    # 审核人不是发起人：需在管理员名单里才允许裁决（TOPIC6_ADMIN_OPEN_IDS）。
+    hitl = hitl_mod.Topic6Hitl(hitl_mod.Topic6HitlDeps(
+        store=store, runner=runner, admin_open_ids=("ou_reviewer",)
+    ))
     asyncio.run(
         hitl.handle_card_action(
             {

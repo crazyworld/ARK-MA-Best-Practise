@@ -26,11 +26,13 @@ from pathlib import Path
 from typing import Any, Optional
 
 try:
+    from .active_policy import may_review
     from .feishu_doc_publisher import artifact_errors, artifact_urls
     from .job_notifier import JobNotifier
     from .pipeline_store import HcEvent, PipelineJob, PipelineStore
     from .topic6_runner import Topic6CardSenderProtocol, Topic6Runner
 except ImportError:  # pragma: no cover - standalone compatibility
+    from active_policy import may_review
     from feishu_doc_publisher import artifact_errors, artifact_urls
     from job_notifier import JobNotifier
     from pipeline_store import HcEvent, PipelineJob, PipelineStore
@@ -536,6 +538,8 @@ class Topic6HitlDeps:
     process_files: Optional["ProcessFileDelivery"] = None
     # 不等人工、直接按 pass 续跑的 HC(TOPIC6_AUTO_PASS_HC,缺省 HC1)
     auto_pass_hc: tuple[str, ...] = ()
+    # 除发起人外可代审的管理员(TOPIC6_ADMIN_OPEN_IDS)；留空 = 只有发起人能点
+    admin_open_ids: tuple[str, ...] = ()
 
 
 class Topic6Hitl(Topic6CardSenderProtocol):
@@ -556,6 +560,7 @@ class Topic6Hitl(Topic6CardSenderProtocol):
         self._notifier = deps.notifier
         self._process_files = deps.process_files
         self._auto_pass_hc = frozenset(deps.auto_pass_hc)
+        self._admin_open_ids = frozenset(deps.admin_open_ids)
 
     async def _deliver_process_files(self, job: PipelineJob) -> None:
         try:
@@ -774,6 +779,19 @@ class Topic6Hitl(Topic6CardSenderProtocol):
             return
         if job.status in ("stopping", "stopped"):
             self._reply_sync(job.chat_id, "任务正在停止或已停止，审核按钮已失效。")
+            return
+        # 归属校验：只有发起人本人或配置里的管理员能裁决他人任务（与 /continue 同口径）。
+        operator_open_id, _ = _extract_operator_open_id(action)
+        if not may_review(job, operator_open_id, tuple(self._admin_open_ids)):
+            log.info(
+                "topic6 handle_card_action: 越权审核被拒 job=%s operator=%s",
+                job.job_id,
+                operator_open_id,
+            )
+            self._reply_sync(
+                job.chat_id,
+                f"任务 {job.job_id} 不是你发起的，只有发起人或管理员可以审核。",
+            )
             return
 
         note = _extract_action_note(action) or ""

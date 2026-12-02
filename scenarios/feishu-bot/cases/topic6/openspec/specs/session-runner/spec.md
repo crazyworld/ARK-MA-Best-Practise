@@ -7,11 +7,25 @@
 
 ## Requirements
 
-### Requirement: 全局单活跃任务
-`start_job` SHALL 在 `asyncio.Lock` 内串行执行"检查活跃任务 → 创建 Session → 落库"。只要全局存在任一 `running|wait_hc` 任务，MUST 抛 `Topic6RunnerError("当前已有热点周报任务{运行中|等待审核}（mode=…，phase=…）。请等待前一个任务结束后再发起。")`。
+### Requirement: 每发起人单活跃 + 全局并发上限
+`start_job` SHALL 在 `asyncio.Lock` 内串行执行"检查活跃任务 → 创建 Session → 落库"。互斥维度 MUST 是 `user_open_id`：同一发起人已有任一 `running|wait_hc|stopping` 任务时 MUST 抛 `Topic6RunnerError("你已有一个热点周报任务{运行中|等待审核}（mode=…，phase=…，job=…）。请等它结束后再发起；要立刻重开请先发送 /new 取消它。")`；不同发起人之间 MUST NOT 互斥。判定 MUST 先本人、后全局容量。
+
+全局容量 `max_concurrent_jobs`（`TOPIC6_MAX_CONCURRENT_JOBS`，缺省 3，0=不限）到顶时 MUST 抛 `Topic6RunnerError("当前并发已满（n/limit），请稍后再发起。")`，MUST NOT 排队。判定逻辑由 `active_policy.check_can_start` 提供（不依赖 arkagent，可单测）。
+
+#### Scenario: 同一人跨群再触发
+- **WHEN** 用户 A 在群 1 有 `wait_hc` 任务，又在群 2 发送 `/start`
+- **THEN** 拒绝，并提示 A 自己那条任务的 `job_id`/`phase`，且指明可用 `/new` 取消
+
+#### Scenario: 不同人并行
+- **WHEN** 用户 A 有 `wait_hc` 任务，用户 B 发送 `/start` 且全局未到上限
+- **THEN** B 正常创建 Session，A 的任务不受影响
+
+#### Scenario: 全局容量到顶
+- **WHEN** 全库 `running|wait_hc|stopping` 已达 `max_concurrent_jobs`
+- **THEN** 新的发起被拒绝并回复 `当前并发已满（n/limit）`，不排队
 
 #### Scenario: 并发触发
-- **WHEN** 两条触发消息几乎同时到达
+- **WHEN** 同一用户的两条触发消息几乎同时到达
 - **THEN** 只有一条创建 Session，另一条收到已有任务提示
 
 ### Requirement: Session 创建契约

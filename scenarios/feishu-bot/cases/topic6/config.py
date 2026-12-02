@@ -6,6 +6,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Optional
 
+try:
+    from .active_policy import DEFAULT_MAX_CONCURRENT_JOBS, normalize_limit
+except ImportError:  # pragma: no cover - standalone compatibility
+    from active_policy import DEFAULT_MAX_CONCURRENT_JOBS, normalize_limit
+
 
 # 每个任务的过程/结果文件（job 文件夹、Phase F 报告文档）都授 full_access 的邮箱。
 # TOPIC6_SHARE_EMAILS 显式配置时整体覆盖（逗号分隔；配成空串=不共享）。
@@ -57,6 +62,8 @@ class Topic6Config:
     admin_open_ids: tuple[str, ...] = ()
     share_emails: tuple[str, ...] = DEFAULT_SHARE_EMAILS
     auto_pass_hc: tuple[str, ...] = DEFAULT_AUTO_PASS_HC
+    # 全局同时运行的热点周报任务上限（跨用户）。0 = 不限；到顶直接回绝，不排队。
+    max_concurrent_jobs: int = DEFAULT_MAX_CONCURRENT_JOBS
     # Gateway 侧妙搭兜底发布（Phase H 遇不可抗力时的 backup）。cli 为空 = 不启用兜底，行为与原来一致。
     miaoda_cli_bin: str = ""
     miaoda_node_bin_dir: str = ""
@@ -135,6 +142,7 @@ def load_case_config(env: Optional[Mapping[str, str]] = None) -> Topic6Config:
                 if e.strip()
             )
         ),
+        max_concurrent_jobs=normalize_limit(environ.get("TOPIC6_MAX_CONCURRENT_JOBS")),
         auto_pass_hc=_auto_pass_hc(environ),
         miaoda_cli_bin=(environ.get("TOPIC6_MIAODA_CLI_BIN") or "").strip(),
         miaoda_node_bin_dir=(environ.get("TOPIC6_MIAODA_NODE_BIN_DIR") or "").strip(),

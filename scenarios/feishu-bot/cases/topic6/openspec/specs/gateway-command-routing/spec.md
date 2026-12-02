@@ -55,10 +55,10 @@
 ### Requirement: 命令分发顺序
 文本 MUST 先经 `normalize_user_text` 去除开头的 `@xxx`，再按以下固定顺序匹配，命中即返回：
 
-1. `/new` → 取消当前会话键的活跃任务（见 session-runner）；取消后停止该 job 的产物同步并做一次最终 `sync_once`
+1. `/new` → 取消**该发起人名下全部**活跃任务（跨群、跨话题；维度与 `/start` 的闸门一致，见 session-runner）；无活跃任务时回复"你名下没有活跃任务"；多个任务按 `started_at ASC` 逐个取消，每个都停止产物同步并做一次最终 `sync_once`
 2. `/continue` 或 `/resume` [补充消息]（正则 `^/(?:continue|resume)(?:\s+(.*))?$`，忽略大小写）→ 注入补充消息，缺省为"继续"；回复进度卡片时按卡片定位任务(仅发起人或 `TOPIC6_ADMIN_OPEN_IDS` 管理员)；若任务已因历史 `online_url` 收口为 `done`，回复发布链接
 3. `/republish [job_id|session_id]`（正则 `^/republish(?:\s+(\S+))?$`，忽略大小写）→ 在原 Session 里只重跑 Phase G+H（见 session-runner「网页重新发布」）；无参数时取本会话最近一个已过 HC3 的任务；`Topic6RunnerError` 以 `[/republish] <原因>` 原文回复；成功后启动该 job 的产物同步
-4. `/log [session_id]` → 列出 Session 事件摘要（>4000 字截断）；无参数时取**全局**最新活跃任务，没有则取最近一条任务的 Session
+4. `/log [session_id]` → 列出 Session 事件摘要（>4000 字截断）；无参数时取**当前发起人**最新活跃任务，没有则取本会话中该发起人最近一条任务的 Session（MUST NOT 取他人任务）
 5. `/test_feishu` → 用 tenant token 在 Drive 建文件夹/表格/上传文件后删除，返回各步结果
 6. `/test_phase_f` → 以子进程运行 `publish_report_to_feishu.py` 的 mock 数据（超时 120s，剔除 `LARKSUITE_CLI_*` 环境变量）验证 fallback 链路
 7. HC 备注正文（`hitl.handle_remark_message`）

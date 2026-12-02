@@ -272,3 +272,87 @@ def test_text_reject_drives_real_hitl(tmp_path):
     assert runner.resume_job.await_args[0][1] == "HC3 reject: 标题换成周报"
     assert runner.patch_job_card.await_count == 1
     store.close()
+
+
+# ---- 多人并行：文字审核只命中发言人自己的任务；越权在 handle_card_action 统一拦 ------
+
+
+def test_text_pass_without_card_root_only_targets_own_job(tmp_path):
+    """同群两人各有待审任务：B 在主聊天说「通过」只能命中 B 的任务，绝不会落到 A 的任务上。"""
+    store = PipelineStore(str(tmp_path / "t6.db"))
+    actions: list = []
+
+    class Hitl:
+        async def handle_remark_message(self, **_kw):
+            return False
+
+        async def handle_card_action(self, action):
+            actions.append(action)
+
+    async def reply(_chat, _text):
+        pass
+
+    gw = Topic6Gateway(
+        SimpleNamespace(authorized_open_ids=(), skip_miaoda_oauth=True, proxy_open_ids=()),
+        SimpleNamespace(complete_event=lambda *_a: None),
+        SimpleNamespace(), Hitl(), SimpleNamespace(), reply, None, pipeline_store=store,
+    )
+    job_a = store.create_job(chat_id="c1", thread_id="", user_open_id="ou_a", ma_session_id="sa",
+                             mode="full", project_dir="/workspace/a")
+    store.append_hc_event(job_a.job_id, "HC2", {"k": 1}, card_message_id="om_a")
+    store.mark_wait_hc(job_a.job_id, "HC2")
+    job_b = store.create_job(chat_id="c1", thread_id="", user_open_id="ou_b", ma_session_id="sb",
+                             mode="full", project_dir="/workspace/b")
+    event_b = store.append_hc_event(job_b.job_id, "HC1", {"k": 1}, card_message_id="om_b")
+    store.mark_wait_hc(job_b.job_id, "HC1")
+
+    _run(gw._process(_msg("通过", user_open_id="ou_b")))
+    assert [a["action"]["value"]["job_id"] for a in actions] == [job_b.job_id]
+    assert actions[0]["action"]["value"]["event_id"] == event_b
+
+    actions.clear()
+    _run(gw._process(_msg("通过", user_open_id="ou_c")))   # 无任务的人：不消费
+    assert actions == []
+    store.close()
+
+
+@pytest.mark.parametrize("admins, allowed", [((), False), (("ou_admin",), True)])
+def test_non_owner_review_is_refused_unless_admin(tmp_path, admins, allowed):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from cases.topic6.topic6_hitl import Topic6Hitl, Topic6HitlDeps
+
+    store = PipelineStore(str(tmp_path / "t6.db"))
+    job = store.create_job(chat_id="c1", thread_id="", user_open_id=HUMAN, ma_session_id="s1",
+                           mode="full", project_dir="/workspace/x")
+    event_id = store.append_hc_event(job.job_id, "HC2", {"k": 1}, card_message_id="om_card")
+    store.mark_wait_hc(job.job_id, "HC2")
+    sent: list[str] = []
+    runner = MagicMock()
+    runner.patch_job_card = AsyncMock(return_value="om_card")
+    runner.resume_job = AsyncMock()
+    runner._feishu = SimpleNamespace(
+        resolve_operator_name=lambda *_a, **_k: "",
+        send_to_chat=lambda _chat, text, *_a, **_k: sent.append(text),
+    )
+    hitl = Topic6Hitl(Topic6HitlDeps(store=store, runner=runner, admin_open_ids=admins))
+
+    _run(hitl.handle_card_action({
+        "open_message_id": "om_card",
+        "chat_id": "c1",
+        "operator": {"open_id": "ou_admin"},
+        "action": {"value": {"decision": "pass", "event_id": event_id,
+                             "job_id": job.job_id, "hc": "HC2"}},
+    }))
+
+    hc = store.get_hc_event(event_id)
+    if allowed:
+        assert hc.resolved_at is not None and hc.user_decision == "pass"
+        assert runner.resume_job.await_count == 1
+    else:
+        assert hc.resolved_at is None and hc.user_decision == ""
+        assert runner.resume_job.await_count == 0
+        assert runner.patch_job_card.await_count == 0
+        assert store.get_job(job.job_id).status == "wait_hc"
+        assert any("不是你发起的" in text for text in sent)
+    store.close()

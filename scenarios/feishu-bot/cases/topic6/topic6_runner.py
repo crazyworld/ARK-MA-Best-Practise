@@ -35,6 +35,7 @@ from arkagent.ark import ArkClient, event_error, event_progress, event_requires_
 from arkagent.feishu import FeishuSender
 from arkagent.session_state import is_session_resumable, session_status_from_payload
 try:
+    from .active_policy import DEFAULT_MAX_CONCURRENT_JOBS, ActiveJobConflict, check_can_start
     from .job_notifier import JobNotifier
     from .pipeline_store import (
         FAILURE_SCOPE_RECOVERABLE,
@@ -52,6 +53,7 @@ try:
     )
     from .topic6_progress_card import MAX_TOOL_LINES, build_progress_card
 except ImportError:  # pragma: no cover - standalone compatibility
+    from active_policy import DEFAULT_MAX_CONCURRENT_JOBS, ActiveJobConflict, check_can_start
     from job_notifier import JobNotifier
     from pipeline_store import (
         FAILURE_SCOPE_RECOVERABLE,
@@ -329,6 +331,8 @@ class Topic6Config:
     share_emails: Optional[tuple[str, ...]] = None
     # Session 首次消息发送后,SSE 消费的整体超时(秒)。给足 3.5h 主线 + 富余。
     session_timeout_sec: int = 6 * 3600
+    # 全局同时运行任务上限(跨用户;0=不限)。由 Gateway 从 TOPIC6_MAX_CONCURRENT_JOBS 传入。
+    max_concurrent_jobs: int = DEFAULT_MAX_CONCURRENT_JOBS
 
 
 @dataclass
@@ -533,7 +537,8 @@ class Topic6Runner:
     ) -> PipelineJob:
         """创建 MA Session、落库并启动 SSE 消费任务。
 
-        - 整个 Gateway 任意 ``running`` / ``wait_hc`` Job 都会阻止新建任务。
+        - 同一发起人(user_open_id)已有的 ``running`` / ``wait_hc`` Job 会阻止新建任务；
+          不同发起人之间互不影响，只受全局 ``max_concurrent_jobs`` 容量闸门约束。
         - Session 挂载 Memory Store(Agent 经 memory_read 工具读取)承载 topic6 的 lm/ 内容。
         - 首个 user.message 拼「触发词 + 模式 + 用户原始消息」,由 coordinator 解析并按
           system prompt 的 14 步执行。
@@ -542,14 +547,13 @@ class Topic6Runner:
             task_job = self._store.get_job_by_task(task_id)
             if task_job:
                 return task_job
-        existing = self._store.get_active_job()
-        if existing and not skip_global_guard:
-            state = "等待审核" if existing.status == STATUS_WAIT_HC else "运行中"
-            raise Topic6RunnerError(
-                f"当前已有热点周报任务{state}"
-                f"（mode={existing.mode}，phase={existing.current_phase}）。"
-                "请等待前一个任务结束后再发起。"
-            )
+        if not skip_global_guard:
+            try:
+                check_can_start(
+                    self._store, user_open_id, limit=self._config.max_concurrent_jobs
+                )
+            except ActiveJobConflict as conflict:
+                raise Topic6RunnerError(str(conflict)) from conflict
 
         resources = []
         if self._config.memory_store_id:
@@ -958,10 +962,10 @@ class Topic6Runner:
     async def republish_job(self, job: PipelineJob) -> PipelineJob:
         """在原 Session 里只重跑 Phase G+H(重新读取飞书文档配图 → 网页 → 更新同一妙搭应用)。"""
         async with self._start_lock:
-            active = self._store.get_active_job()
-            if active is not None:
+            active = self._store.get_active_job_by_user(job.user_open_id)
+            if active is not None and active.job_id != job.job_id:
                 raise Topic6RunnerError(
-                    f"当前已有任务在运行(job={active.job_id},phase={active.current_phase}),"
+                    f"你已有一个任务在运行(job={active.job_id},phase={active.current_phase}),"
                     "请等它结束后再重新发布。"
                 )
             try:
@@ -1023,31 +1027,28 @@ class Topic6Runner:
             self._active_streams[job.ma_session_id] = task
             return job
 
-    async def cancel_active_job(
-        self, chat_id: str, thread_id: str, user_open_id: str
-    ) -> Optional[PipelineJob]:
-        """取消该会话键上的活跃 job(SSE task + status → failed),让 /new 可以马上开新任务。
+    async def cancel_active_jobs(self, user_open_id: str) -> list[PipelineJob]:
+        """取消该发起人名下的全部活跃 job(SSE task + status → failed),让 /new 立刻重开。
 
-        - 无活跃 job → 返回 None(调用方给"当前没有可取消的任务"的提示)。
-        - 有活跃 job → cancel SSE task、mark_failed(reason=cancelled_by_user)、
-          刷一次进度卡片到失败终态,返回该 job。
+        维度与 ``start_job`` 的闸门一致(只看 user_open_id)，所以不会出现"取消不到、
+        又开不了新的"死锁。先 cancel SSE task 再落库，避免被取消的消费任务把状态写回 running。
+
+        - 无活跃 job → 返回空列表(调用方给"当前没有可取消的任务"的提示)。
+        - 有活跃 job → 逐个 cancel + mark_failed(cancelled_by_user) + 刷卡片到失败终态。
         """
-        job = self._store.get_active_job_by_session_key(chat_id, thread_id, user_open_id)
-        if job is None:
-            return None
-
-        task = self._active_streams.pop(job.ma_session_id, None)
-        if task is not None and not task.done():
-            task.cancel()
+        targets = self._store.list_active_jobs_by_user(user_open_id)
+        for job in targets:
+            task = self._active_streams.pop(job.ma_session_id, None)
+            if task is not None and not task.done():
+                task.cancel()
 
         reason = "cancelled_by_user"
-        self._store.mark_failed(
-            job.job_id, reason, failure_scope=FAILURE_SCOPE_TASK
-        )
-        await self._render_and_patch(
-            job.job_id, status=STATUS_FAILED, error=reason, force=True
-        )
-        return job
+        cancelled = self._store.cancel_active_jobs_by_user(user_open_id, reason=reason)
+        for job in cancelled:
+            await self._render_and_patch(
+                job.job_id, status=STATUS_FAILED, error=reason, force=True
+            )
+        return cancelled
 
     async def recover_active_jobs(self) -> dict[str, str]:
         """Gateway 重启后对账所有活跃任务，并恢复必要的 SSE 订阅。

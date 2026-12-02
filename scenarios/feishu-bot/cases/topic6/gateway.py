@@ -236,32 +236,34 @@ class Topic6Gateway:
                 text = normalize_user_text(text.partition("\n")[2], message.mentioned_bot)
 
             if text == "/new":
-                cancelled = await self._runner.cancel_active_job(
-                    chat_id=message.chat_id,
-                    thread_id=message.thread_id,
+                # 按发起人取消：跨群、跨话题都算，维度与 /start 的闸门一致。
+                cancelled = await self._runner.cancel_active_jobs(
                     user_open_id=message.user_open_id,
                 )
-                if cancelled is None:
+                if not cancelled:
                     await self._reply(
                         message.chat_id,
-                        "[/new] 收到。当前会话没有活跃任务,可发送 `/start [demo|full|smoke|skip_sampling]` 开新一轮。",
+                        "[/new] 收到。你名下没有活跃任务,可发送 `/start [demo|full|smoke|skip_sampling]` 开新一轮。",
                     )
                 else:
                     if self._artifact_sync is not None:
-                        self._artifact_sync.stop(cancelled.job_id)
-                        try:
-                            await self._artifact_sync.sync_once(
-                                cancelled.job_id, cancelled.ma_session_id
-                            )
-                        except Exception as error:  # noqa: BLE001
-                            log.warning(
-                                "topic6 final artifact sync failed job=%s: %s",
-                                cancelled.job_id,
-                                error,
-                            )
+                        for job in cancelled:
+                            self._artifact_sync.stop(job.job_id)
+                            try:
+                                await self._artifact_sync.sync_once(
+                                    job.job_id, job.ma_session_id
+                                )
+                            except Exception as error:  # noqa: BLE001
+                                log.warning(
+                                    "topic6 final artifact sync failed job=%s: %s",
+                                    job.job_id,
+                                    error,
+                                )
+                    job_ids = "、".join(job.job_id for job in cancelled)
                     await self._reply(
                         message.chat_id,
-                        f"[/new] 已取消当前任务 job_id={cancelled.job_id}(状态置为 failed:cancelled_by_user)。可再发 `/start` 开新一轮。",
+                        f"[/new] 已取消你名下的 {len(cancelled)} 个任务 job_id={job_ids}"
+                        "(状态置为 failed:cancelled_by_user)。可再发 `/start` 开新一轮。",
                     )
                 self._store.complete_event(message.event_id, "completed")
                 return
@@ -405,7 +407,9 @@ class Topic6Gateway:
             phase_hint = ""
             session_hint = ""
             if hasattr(self, "_pipeline_store") and self._pipeline_store:
-                active = self._pipeline_store.get_active_job()
+                active = self._pipeline_store.get_active_job_by_user(
+                    message.user_open_id
+                )
                 if active:
                     phase_hint = f"（job={active.job_id}, phase={active.current_phase}）"
                     session_hint = f"\nsession_id: {active.ma_session_id}（可用 /log {active.ma_session_id} 查看日志）"
@@ -418,7 +422,9 @@ class Topic6Gateway:
     async def _resolve_hc_by_text(self, message: IncomingMessage, text: str) -> bool:
         """待审 HC 时 @bot 发「通过 / 打回 原因 / 补充 内容」，等价于点卡片按钮。
 
-        定位：话题根是 HC 卡片 → 按卡片反查；否则取本群当前活跃任务的未处理 HC。
+        定位：话题根是 HC 卡片 → 按卡片反查；否则取发言人自己在本群的待审任务的未处理 HC。
+        多人并行时不能再取"全局最新活跃任务"——那会把 A 的「通过」打到 B 的任务上。
+        归属校验（发起人/管理员）由 handle_card_action 统一做。
         构造与卡片回调同形的 dict 交给 handle_card_action，落库/patch 卡片/resume/通知全复用。
         """
         parsed = parse_text_hc_decision(text)
@@ -427,7 +433,7 @@ class Topic6Gateway:
             return False
         hc_event = store.get_pending_hc_by_card(message.root_id) if message.root_id else None
         if hc_event is None:
-            job = store.get_active_job()
+            job = store.get_active_job_by_user(message.user_open_id)
             if job is None or job.chat_id != message.chat_id or job.status != STATUS_WAIT_HC:
                 return False
             hc_event = store.latest_hc_for_job(job.job_id, job.current_phase)
@@ -697,10 +703,14 @@ class Topic6Gateway:
         source_job = None
         if not session_id:
             # 无参数：从当前活跃任务或最近任务取
-            source_job = self._pipeline_store.get_active_job()
+            source_job = self._pipeline_store.get_active_job_by_user(user_open_id)
             if source_job is None:
-                jobs = self._pipeline_store.list_jobs(limit=1)
-                source_job = jobs[0] if jobs else None
+                recent = [
+                    job
+                    for job in self._pipeline_store.list_jobs_for_chat(chat_id, limit=20)
+                    if job.user_open_id == user_open_id
+                ]
+                source_job = recent[0] if recent else None
             if source_job is None:
                 await self._reply(chat_id, "[/log] 没有找到任何任务记录。请指定 session_id：`/log <session_id>`")
                 return
@@ -1064,6 +1074,7 @@ def build_gateway(config: Topic6Config, ark, sender, loop: asyncio.AbstractEvent
                 v for v in (config.lark_bot_vault_id, config.vault_id) if v
             ),
             share_emails=config.share_emails,
+            max_concurrent_jobs=config.max_concurrent_jobs,
         ),
         loop=loop,
         extra_headers=_byok_model_headers(config),
@@ -1089,6 +1100,7 @@ def build_gateway(config: Topic6Config, ark, sender, loop: asyncio.AbstractEvent
         notifier=notifier,
         process_files=process_files,
         auto_pass_hc=config.auto_pass_hc,
+        admin_open_ids=config.admin_open_ids,
     ))
     runner.bind_card_sender(hitl)
     runner.bind_process_files(process_files, artifact_sync)

@@ -591,8 +591,8 @@ async def test_new_command_stops_poller_and_runs_final_artifact_sync():
             pass
 
     class Runner:
-        async def cancel_active_job(self, **_kwargs):
-            return job
+        async def cancel_active_jobs(self, **_kwargs):
+            return [job]
 
     class ArtifactSync:
         def stop(self, job_id):
@@ -621,7 +621,7 @@ async def test_new_command_stops_poller_and_runs_final_artifact_sync():
         ("stop", "job-1"),
         ("sync", "job-1", "session-1"),
     ]
-    assert "已取消当前任务" in replies[0]
+    assert "已取消你名下的 1 个任务" in replies[0]
 
 
 async def test_runner_mounts_static_and_user_vaults_on_new_session(tmp_path):

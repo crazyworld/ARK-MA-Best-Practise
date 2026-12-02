@@ -72,8 +72,12 @@ stateDiagram-v2
 
 ### Requirement: 任务查询语义
 系统 SHALL 提供以下查询并保持语义稳定：
-- `get_active_job()`：全局最新一条 `running|wait_hc`（按 `started_at DESC`），用于"同一 Gateway 只允许一个活跃 Job"。
-- `get_active_job_by_session_key(chat, thread, user)`：会话键上最新 `running|wait_hc`，用于 `/new`。
+- `get_active_job()`：全局最新一条 `running|wait_hc|stopping`（按 `started_at DESC`）。仅排障查询用，**不再**作为发起闸门。
+- `get_active_job_by_user(user)`：该用户最新 `running|wait_hc|stopping`（跨群、跨话题），用于 `/start` 的每发起人互斥。
+- `list_active_jobs_by_user(user)`：该用户全部活跃任务（`started_at ASC`），用于 `/new`。
+- `count_active_jobs()`：全库活跃任务数，只用于全局并发上限。
+- `cancel_active_jobs_by_user(user, reason="cancelled_by_user")`：把该用户全部活跃任务 `mark_failed(failure_scope=task)`，返回被取消的 job（旧→新）。
+- `get_active_job_by_session_key(chat, thread, user)`：会话键上最新 `running|wait_hc`，供备注补发等"同一话题内定位"的场景。
 - `get_resumable_job_by_session_key(chat, thread, user)`：会话键上 `updated_at` 最新的 `running|wait_hc|failed|stopped`，用于 `/continue`。
 - `list_active_jobs()`：全部 `running|wait_hc`（`started_at ASC`），用于启动恢复。
 - `list_jobs(status, limit=50)`、`get_job_by_ma_session(session_id)`。
@@ -84,9 +88,13 @@ stateDiagram-v2
 - **WHEN** 任务因 SSE 断线被 `mark_failed`，用户在同一会话发送 `/continue`
 - **THEN** `get_resumable_job_by_session_key` 返回该任务
 
-#### Scenario: 跨用户互斥
+#### Scenario: 同一人跨会话仍互斥
+- **WHEN** 用户 A 在群 1 有 `running` 任务，又在群 2 触发
+- **THEN** `get_active_job_by_user(A)` 返回该任务，A 的启动被拒绝
+
+#### Scenario: 跨用户不互斥
 - **WHEN** 用户 A 有 `running` 任务，用户 B 在另一群触发
-- **THEN** `get_active_job()` 返回 A 的任务，B 的启动被拒绝
+- **THEN** `get_active_job_by_user(B)` 为空，B 的启动不被 A 的任务阻塞（是否放行由全局并发上限决定）
 
 ### Requirement: HC 审核事件
 `append_hc_event` MUST 拒绝 `hc_kind ∉ HC_KINDS`（`ValueError`）。`resolve_hc_event(event_id, decision, note, operator_label)` SHALL 写入决策并设置 `resolved_at`。`append_remark` SHALL 只写 `user_note` 不 resolve。`get_pending_hc_by_card(card_message_id)` SHALL 只返回 `resolved_at IS NULL` 的最新事件。`latest_hc_for_job(job_id, kind)` 返回同类最新事件（含已 resolve）。`list_resolved_hc_for_job` 按 `created_at, id` 升序。`set_hc_artifacts` 以 JSON 存 Gateway 发布的飞书产物（token/type/url）。

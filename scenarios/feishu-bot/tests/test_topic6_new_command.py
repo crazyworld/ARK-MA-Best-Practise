@@ -1,9 +1,11 @@
 """topic6 /new 指令行为回归。
 
-覆盖 Topic6Runner.cancel_active_job 三种情况:
-1. 无活跃 job → 返回 None,不误改任何行;
-2. 有活跃 job(running + 已挂 SSE task)→ task.cancel 被调、job 落到 failed、返回 job;
-3. cancel 后 get_active_job_by_session_key 返回 None,允许下一次 start_job。
+覆盖 Topic6Runner.cancel_active_jobs(按发起人维度)三种情况:
+1. 无活跃 job → 返回空列表,不误改任何行;
+2. 有活跃 job(running + 已挂 SSE task)→ task.cancel 被调、job 落到 failed、返回 [job];
+3. cancel 后该用户名下无活跃任务,允许下一次 start_job。
+
+单活跃口径 = 每个发起人最多一个活跃任务 + 全局并发上限(默认 3);人与人之间互不阻塞。
 
 不测 Feishu 发卡/发消息(_render_and_patch 被 stub 空掉),不启真实 event loop 之外的任务。
 """
@@ -89,10 +91,8 @@ def loop():
 
 def test_cancel_when_no_active_job(loop, tmp_path):
     runner, _store = _make_runner(tmp_path, loop)
-    result = loop.run_until_complete(
-        runner.cancel_active_job(chat_id="c1", thread_id="", user_open_id="u1")
-    )
-    assert result is None
+    result = loop.run_until_complete(runner.cancel_active_jobs(user_open_id="u1"))
+    assert result == []
 
 
 def test_cancel_active_job_cancels_task_and_marks_failed(loop, tmp_path):
@@ -112,9 +112,7 @@ def test_cancel_active_job_cancels_task_and_marks_failed(loop, tmp_path):
     async def _run():
         task = loop.create_task(_forever())
         runner._active_streams[job.ma_session_id] = task
-        cancelled = await runner.cancel_active_job(
-            chat_id="c1", thread_id="", user_open_id="u1"
-        )
+        cancelled = await runner.cancel_active_jobs(user_open_id="u1")
         # 让被 cancel 的 task 真正走完 CancelledError,避免 pytest 报 pending。
         try:
             await task
@@ -123,8 +121,7 @@ def test_cancel_active_job_cancels_task_and_marks_failed(loop, tmp_path):
         return cancelled, task
 
     cancelled, task = loop.run_until_complete(_run())
-    assert cancelled is not None
-    assert cancelled.job_id == job.job_id
+    assert [j.job_id for j in cancelled] == [job.job_id]
     assert task.cancelled()
     # 落库状态 = failed,原因 = cancelled_by_user
     reloaded = store.get_job(job.job_id)
@@ -144,13 +141,42 @@ def test_cancel_frees_session_key_for_next_start(loop, tmp_path):
         mode="full",
         project_dir="/workspace/x",
     )
-    loop.run_until_complete(
-        runner.cancel_active_job(chat_id="c1", thread_id="", user_open_id="u1")
-    )
+    loop.run_until_complete(runner.cancel_active_jobs(user_open_id="u1"))
     assert store.get_active_job_by_session_key("c1", "", "u1") is None
+    assert store.get_active_job_by_user("u1") is None
 
 
-def test_global_active_job_blocks_another_user_and_chat(loop, tmp_path):
+def test_new_cancels_same_user_jobs_across_threads_but_not_others(loop, tmp_path):
+    """回归:任务卡片在自动话题里、用户在主聊天发 /new,旧实现按会话键查不到导致死锁。"""
+    runner, store = _make_runner(tmp_path, loop)
+    mine = store.create_job(
+        chat_id="c1", thread_id="omt-topic", user_open_id="u1",
+        ma_session_id="session-1", mode="full", project_dir="/workspace/x",
+    )
+    store.mark_wait_hc(mine.job_id, "HC2")
+    other = store.create_job(
+        chat_id="c1", thread_id="", user_open_id="u2",
+        ma_session_id="session-2", mode="full", project_dir="/workspace/y",
+    )
+    cancelled = loop.run_until_complete(runner.cancel_active_jobs(user_open_id="u1"))
+    assert [j.job_id for j in cancelled] == [mine.job_id]
+    assert store.get_job(mine.job_id).status == STATUS_FAILED
+    assert store.get_job(other.job_id).status == pipeline_store.STATUS_RUNNING
+
+
+def _start(loop, runner, *, user, chat="another-chat", thread="thread-2"):
+    return loop.run_until_complete(
+        runner.start_job(
+            chat_id=chat,
+            thread_id=thread,
+            user_open_id=user,
+            mode="full",
+            user_message="热点周报 full",
+        )
+    )
+
+
+def test_same_user_second_task_is_refused_across_chats(loop, tmp_path):
     runner, store = _make_runner(tmp_path, loop)
     existing = store.create_job(
         chat_id="c1",
@@ -165,22 +191,68 @@ def test_global_active_job_blocks_another_user_and_chat(loop, tmp_path):
     with pytest.raises(
         Topic6RunnerError,
         match=(
-            r"当前已有热点周报任务运行中"
-            r"（mode=demo，phase=C2）。请等待前一个任务结束后再发起。"
+            r"你已有一个热点周报任务运行中"
+            rf"（mode=demo，phase=C2，job={existing.job_id}）。"
+            r".*/new"
         ),
     ):
-        loop.run_until_complete(
-            runner.start_job(
-                chat_id="another-chat",
-                thread_id="thread-2",
-                user_open_id="u2",
-                mode="full",
-                user_message="热点周报 full",
-            )
+        _start(loop, runner, user="u1")
+
+
+def test_other_user_is_not_blocked_by_someone_elses_task(loop, tmp_path):
+    captured = {}
+
+    class _Ark(_StubArk):
+        async def create_session(self, _agent, _env, **kwargs):
+            captured.update(kwargs)
+            raise RuntimeError("reached-create-session")
+
+    store = PipelineStore(str(tmp_path / "topic6.db"))
+    runner = Topic6Runner(
+        _Ark(), _StubSender(), store,
+        RunnerConfig(coordinator_agent_id="a", environment_id="e"), loop=loop,
+    )
+    existing = store.create_job(
+        chat_id="c1", thread_id="", user_open_id="u1",
+        ma_session_id="session-1", mode="full", project_dir="/workspace/x",
+    )
+    store.mark_wait_hc(existing.job_id, "HC2")
+
+    with pytest.raises(RuntimeError, match="reached-create-session"):
+        _start(loop, runner, user="u2")
+    assert captured["env_overrides"]["FEISHU_USER_OPEN_ID"] == "u2"
+
+
+@pytest.mark.parametrize("limit, blocked", [(3, True), (4, False), (0, False)])
+def test_global_concurrency_cap(loop, tmp_path, limit, blocked):
+    class _Ark(_StubArk):
+        async def create_session(self, *_a, **_k):
+            raise RuntimeError("reached-create-session")
+
+    store = PipelineStore(str(tmp_path / "topic6.db"))
+    runner = Topic6Runner(
+        _Ark(), _StubSender(), store,
+        RunnerConfig(coordinator_agent_id="a", environment_id="e", max_concurrent_jobs=limit),
+        loop=loop,
+    )
+    for index in range(3):
+        store.create_job(
+            chat_id=f"c{index}", thread_id="", user_open_id=f"u{index}",
+            ma_session_id=f"session-{index}", mode="full", project_dir="/workspace/x",
         )
+    if blocked:
+        with pytest.raises(Topic6RunnerError, match=rf"当前并发已满（3/{limit}）"):
+            _start(loop, runner, user="u9")
+    else:
+        with pytest.raises(RuntimeError, match="reached-create-session"):
+            _start(loop, runner, user="u9")
 
 
-def test_global_active_job_is_released_after_terminal_status(tmp_path):
+def test_default_concurrency_cap_is_three():
+    assert RunnerConfig(coordinator_agent_id="a", environment_id="e").max_concurrent_jobs == 3
+
+
+def test_user_active_job_is_released_after_terminal_status(tmp_path):
     store = PipelineStore(str(tmp_path / "topic6.db"))
     job = store.create_job(
         chat_id="c1",
@@ -191,9 +263,11 @@ def test_global_active_job_is_released_after_terminal_status(tmp_path):
         project_dir="/workspace/x",
     )
 
-    assert store.get_active_job().job_id == job.job_id
+    assert store.get_active_job_by_user("u1").job_id == job.job_id
+    assert store.count_active_jobs() == 1
     store.mark_done(job.job_id)
-    assert store.get_active_job() is None
+    assert store.get_active_job_by_user("u1") is None
+    assert store.count_active_jobs() == 0
 
 
 def test_runner_persists_coordinator_reported_project_dir(loop, tmp_path):
@@ -1078,17 +1152,29 @@ def test_republish_rejects_before_hc3_busy_session_and_other_chat(loop, tmp_path
     assert store.get_job(done.job_id).status == pipeline_store.STATUS_DONE
 
 
-def test_republish_blocked_while_another_job_active(loop, tmp_path):
+def test_republish_blocked_while_same_user_has_another_active_job(loop, tmp_path):
     ark = _RepublishArk()
     runner, store, _ = _republish_runner(tmp_path, loop, ark)
+    done = _done_job(store)
+    store.create_job(
+        chat_id="c9", thread_id="", user_open_id="u1",
+        ma_session_id="sesn-run", mode="full", project_dir="/workspace/W46",
+    )
+    with pytest.raises(Topic6RunnerError, match="你已有一个任务在运行"):
+        loop.run_until_complete(runner.republish_job(done))
+    assert store.get_job(done.job_id).status == pipeline_store.STATUS_DONE
+
+
+def test_republish_not_blocked_by_other_users_active_job(loop, tmp_path):
+    ark = _RepublishArk(events=_published_events())
+    runner, store, spawned = _republish_runner(tmp_path, loop, ark)
     done = _done_job(store)
     store.create_job(
         chat_id="c9", thread_id="", user_open_id="u9",
         ma_session_id="sesn-run", mode="full", project_dir="/workspace/W46",
     )
-    with pytest.raises(Topic6RunnerError, match="已有任务在运行"):
-        loop.run_until_complete(runner.republish_job(done))
-    assert store.get_job(done.job_id).status == pipeline_store.STATUS_DONE
+    loop.run_until_complete(runner.republish_job(done))
+    assert spawned["session"] == "sesn-old"
 
 
 def test_republish_failed_after_hc3_is_supported(loop, tmp_path):

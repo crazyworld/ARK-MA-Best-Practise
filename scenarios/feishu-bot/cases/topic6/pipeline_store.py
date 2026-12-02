@@ -523,6 +523,61 @@ class PipelineStore:
             ).fetchall()
         return [self._row_to_job(row) for row in rows]
 
+    # ---- 按发起人的单活跃口径 -------------------------------------------------
+    # 会话键(chat_id, thread_id, user_open_id)在话题群里会漂移：任务可能发起于主聊天、
+    # 卡片发在自动建的话题里，用户又在另一个话题里发命令。所以"谁在跑任务"只按
+    # user_open_id 判定，不看 chat/thread。
+
+    def get_active_job_by_user(self, user_open_id: str) -> Optional[PipelineJob]:
+        """该用户最新的活跃任务(跨群、跨话题)；完成/失败/停止的历史任务不返回。"""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM pipeline_jobs
+                WHERE user_open_id = ? AND status IN (?, ?, ?)
+                ORDER BY started_at DESC LIMIT 1
+                """,
+                (user_open_id, STATUS_RUNNING, STATUS_WAIT_HC, STATUS_STOPPING),
+            ).fetchone()
+        return self._row_to_job(row) if row else None
+
+    def list_active_jobs_by_user(self, user_open_id: str) -> list[PipelineJob]:
+        """该用户全部活跃任务(旧→新)，供 /new 一次清干净。"""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM pipeline_jobs
+                WHERE user_open_id = ? AND status IN (?, ?, ?)
+                ORDER BY started_at ASC
+                """,
+                (user_open_id, STATUS_RUNNING, STATUS_WAIT_HC, STATUS_STOPPING),
+            ).fetchall()
+        return [self._row_to_job(row) for row in rows]
+
+    def count_active_jobs(self) -> int:
+        """全库活跃任务数，只给全局并发上限用。"""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) FROM pipeline_jobs
+                WHERE status IN (?, ?, ?)
+                """,
+                (STATUS_RUNNING, STATUS_WAIT_HC, STATUS_STOPPING),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def cancel_active_jobs_by_user(
+        self, user_open_id: str, reason: str = "cancelled_by_user"
+    ) -> list[PipelineJob]:
+        """把该用户全部活跃任务收口为 failed(<reason>)，返回被取消的 job（旧→新）。
+
+        与 /new 的语义一致:失败终态 + failure_scope=task（不可续跑），槽位立刻释放。
+        """
+        targets = self.list_active_jobs_by_user(user_open_id)
+        for job in targets:
+            self.mark_failed(job.job_id, reason, failure_scope=FAILURE_SCOPE_TASK)
+        return targets
+
     def get_job_by_progress_card(
         self, chat_id: str, card_message_id: str
     ) -> Optional[PipelineJob]:

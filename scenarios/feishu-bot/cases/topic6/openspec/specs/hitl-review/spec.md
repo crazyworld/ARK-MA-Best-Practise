@@ -59,10 +59,11 @@ Gateway 启动时 `init_folder_permissions` SHALL 为 `AUTHORIZED_OPEN_IDS` 中�
 2. 先按 `event_id` 反查 HC 事件，失败再按 `open_message_id`/`message_id` 查未决事件；找不到则忽略。
 3. 已 resolve 的事件 MUST 视为重复回调：只再 patch 一次已处理卡，不重复续跑。
 4. 从 `form_value.reject_reason | remark_note | note` 或 `input_value` 取说明。`remark` 且无说明时 MUST 只 `append_remark(PENDING_REMARK_NOTE="等待补充说明")` 并提示"请再 @bot 一条说明"，不 resolve、不续跑。
-5. 解析操作人标签：`resolve_operator_name` 真名 → `操作人 ...<open_id 后6位>` → `未知操作人`。
-6. **先** `resolve_hc_event` 落库，**再** patch 已处理卡（失败不阻塞）。
-7. 构造决策消息：`HCx pass` / `HCx reject: <原因|无说明>` / `HCx remark: <补充|无补充>`；HC1/HC2 的 pass 追加宽表回读提示。
-8. `runner.resume_job(job, message)`，成功后回复"{HC} 审核结果：{通过|打回|补充说明}，Pipeline 继续运行中。（操作人：…）"；失败回复"⚠️ {HC} 续跑失败:…"。
+5. **归属校验**（早于任何落库/patch）：操作人 MUST 是任务发起人（`job.user_open_id`）或 `TOPIC6_ADMIN_OPEN_IDS` 中的人，否则回复"任务 … 不是你发起的，只有发起人或管理员可以审核"并 return，MUST NOT `resolve_hc_event`。操作人缺失一律拒绝。口径由 `active_policy.may_review` 提供。
+6. 解析操作人标签：`resolve_operator_name` 真名 → `操作人 ...<open_id 后6位>` → `未知操作人`。
+7. **先** `resolve_hc_event` 落库，**再** patch 已处理卡（失败不阻塞）。
+8. 构造决策消息：`HCx pass` / `HCx reject: <原因|无说明>` / `HCx remark: <补充|无补充>`；HC1/HC2 的 pass 追加宽表回读提示。
+9. `runner.resume_job(job, message)`，成功后回复"{HC} 审核结果：{通过|打回|补充说明}，Pipeline 继续运行中。（操作人：…）"；失败回复"⚠️ {HC} 续跑失败:…"。
 
 `reject` MUST 注入 Session 由 Coordinator 决定回退或调整，Gateway MUST NOT 直接终止任务。
 
