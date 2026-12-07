@@ -35,6 +35,7 @@
       "LLM_RELAY_BASE_URL": "${LLM_RELAY_BASE_URL}",
       "DATAHUB_MODEL_ID": "DeepSeek-V4-Flash",
       "C2_CHAT_MODEL_ID": "DeepSeek-V4.1-Flash",
+      "C2_FALLBACK_MODEL_IDS": "claude-sonnet-5-5",
       "EMBEDDING_MODEL_ID": "Doubao-embedding",
       "EMBEDDING_IS_MULTIMODAL": "false"
     }

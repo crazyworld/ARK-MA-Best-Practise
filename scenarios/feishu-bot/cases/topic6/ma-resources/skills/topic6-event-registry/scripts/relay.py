@@ -55,6 +55,7 @@ PRICING = {
     "DeepSeek-V4.1-Flash": (0.5, 2.0),
     "claude-opus-4-7": (15.0, 75.0),
     "claude-sonnet-4-6": (3.0, 15.0),
+    "claude-sonnet-5-5": (3.0, 15.0),
     "claude-haiku-4-5-20251001": (1.0, 5.0),
     "text-embedding-3-small": (0.02, 0.0),
     "Doubao-embedding": (0.0, 0.0),
@@ -85,6 +86,17 @@ if _pricing_override_raw:
     PRICING.update(
         {key: tuple(value) for key, value in json.loads(_pricing_override_raw).items()}
     )
+
+
+def fallback_models() -> list[str]:
+    """C2_FALLBACK_MODEL_IDS：逗号分隔的兜底模型，按顺序尝试。未配置 = 不兜底（原行为）。
+
+    只在主模型「返回内容不是可解析 JSON」时启用（实测 W49 微博 CL0009：DeepSeek-V4.1-Flash
+    对整批 50 条标题 0.2s 内返回固定拒答话术，47 token，同请求重问恒同答案）。
+    截断（max_tokens）、网络错误、HTTP 错误不切换模型，仍按原路径处理。
+    """
+    raw = os.environ.get("C2_FALLBACK_MODEL_IDS") or ""
+    return [m.strip() for m in raw.split(",") if m.strip()]
 
 
 def api_url(base: str, resource: str) -> str:
@@ -144,6 +156,8 @@ class Relay:
                 "缺少 bmc-llm-relay(blueai 模型网关)凭据：需要 LLM_RELAY_BASE_URL 与 "
                 "LLM_RELAY_API_KEY。凭据只从环境变量读取，不要写进文件；不回退 ARK_*。")
         self.model = model
+        self.requested_max_tokens = max_tokens
+        self.fallback_cost = 0.0
         self.max_tokens = effective_max_tokens(model, max_tokens)
         self.system = system
         self.temperature = temperature
@@ -154,11 +168,44 @@ class Relay:
         self.usage = {"input_tokens": 0, "output_tokens": 0,
                       "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
         self.calls = 0
+        self.fallbacks = [m for m in fallback_models() if m != model]
+        self.fallback_used: list[dict] = []
+        self.fallback_tokens = {"input_tokens": 0, "output_tokens": 0}
         # 推理 token(usage.completion_tokens_details.reasoning_tokens)单独累计，不进 usage，
         # 避免改变上层成本台账的字段集合；截断报错里带上本次的拆分，便于区分「推理吃预算」与「正文过长」。
         self.reasoning_tokens = 0
 
     def call(self, user_text: str, extra: str = "") -> str:
+        text = self._call_once(user_text, extra)
+        if not self.fallbacks or _parseable(text):
+            return text
+        for model in self.fallbacks:
+            # 每次兜底新建实例：批次并发时互不共享用量计数
+            sub_relay = Relay(model, self.requested_max_tokens, self.system,
+                              self.temperature, self.timeout, self.retries)
+            sub_relay.fallbacks = []
+            try:
+                alt = sub_relay._call_once(user_text, extra)
+            except Exception as exc:  # 兜底模型自身失败：记录后试下一个
+                print(f"[relay] 兜底模型 {model} 调用失败：{type(exc).__name__}", file=sys.stderr, flush=True)
+                continue
+            ok = _parseable(alt)
+            with self.lock:
+                self.calls += 1
+                for key in self.usage:
+                    self.usage[key] += sub_relay.usage[key]
+                for key in self.fallback_tokens:
+                    self.fallback_tokens[key] += sub_relay.usage[key]
+                self.fallback_cost += sub_relay.cost()
+                self.fallback_used.append({"from": self.model, "to": model, "parseable": ok,
+                                           "primary_head": text[:80]})
+            print(f"[relay] {self.model} 返回不可解析（{text[:40]!r}），换 {model} 重发："
+                  f"{'成功' if ok else '仍不可解析'}", file=sys.stderr, flush=True)
+            if ok:
+                return alt
+        return text
+
+    def _call_once(self, user_text: str, extra: str = "") -> str:
         cap = self.max_tokens
         payload_body = {
             "model": self.model,
@@ -279,8 +326,9 @@ class Relay:
 
     def cost(self) -> float:
         pin, pout = price_of(self.model)
-        return (self.usage["input_tokens"] * pin
-                + self.usage["output_tokens"] * pout) / 1_000_000
+        own_in = self.usage["input_tokens"] - self.fallback_tokens["input_tokens"]
+        own_out = self.usage["output_tokens"] - self.fallback_tokens["output_tokens"]
+        return (own_in * pin + own_out * pout) / 1_000_000 + self.fallback_cost
 
     def call_json(self, user_text: str, attempts: int = 5) -> dict:
         """调用并解析。空返回或解析失败会重试——串行阶段一次失败会毁掉整轮。
@@ -523,6 +571,16 @@ def repair_unescaped_quotes(text: str) -> str:
     return "".join(out)
 
 
+def _parseable(text: str) -> bool:
+    if not text or not text.strip():
+        return False
+    try:
+        parse_json(text)
+        return True
+    except (ValueError, json.JSONDecodeError):
+        return False
+
+
 def parse_json(text: str) -> dict:
     """模型有时会加 markdown 围栏或前后缀说明，都剥掉。"""
     text = text.strip()
@@ -662,8 +720,11 @@ def report(relay: Relay, stage: str, manifest: Path | None = None,
           f"out {usage['output_tokens']} "
           f"| 估算 ${cost:.4f}", flush=True)
     if manifest:
-        log_run(manifest, {"stage": stage, "model": relay.model, "calls": relay.calls,
-                           "cost_usd": round(cost, 5), **usage, **(extra or {})})
+        entry = {"stage": stage, "model": relay.model, "calls": relay.calls,
+                 "cost_usd": round(cost, 5), **usage, **(extra or {})}
+        if getattr(relay, "fallback_used", None):
+            entry["model_fallbacks"] = relay.fallback_used
+        log_run(manifest, entry)
 
 
 def require_full_coverage(expected: Sequence[str], got: Sequence[str],
